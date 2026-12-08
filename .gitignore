@@ -24,3 +24,5 @@ apps/client/public/assets/**/*.webm
 apps/client/public/assets/**/*.webp
 apps/client/public/assets/**/*.woff
 apps/client/public/assets/**/*.woff2
+
+.vercel/

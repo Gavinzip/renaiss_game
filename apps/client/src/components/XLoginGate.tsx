@@ -1,5 +1,6 @@
+import { loadGameSession } from "../state/loadGameSession";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { fetchXAuthSession, logoutXSession, xLoginStartUrl, type XAuthSession } from "../api/auth";
+import { logoutXSession, xLoginStartUrl, type XAuthSession } from "../api/auth";
 import { staticAssetUrl } from "../game/assets/staticAssets";
 import { useArenaI18n, type ArenaText } from "../i18n/arena";
 
@@ -20,7 +21,7 @@ export function XLoginGate({ children }: XLoginGateProps) {
 
   useEffect(() => {
     let alive = true;
-    fetchXAuthSession()
+    loadGameSession()
       .then((nextSession) => {
         if (!alive) return;
         setSession(nextSession);
@@ -40,7 +41,7 @@ export function XLoginGate({ children }: XLoginGateProps) {
 
   const retry = () => {
     setStatus("loading");
-    fetchXAuthSession()
+    loadGameSession()
       .then((nextSession) => {
         setSession(nextSession);
         setEntered(isEnteredSession(nextSession));

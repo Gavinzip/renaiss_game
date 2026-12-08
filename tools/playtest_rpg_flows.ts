@@ -104,6 +104,9 @@ function startGameServer(port: number, profileDbPath = "", preferSqliteWalletCar
     env: {
       ...process.env,
       PORT: String(port),
+      DEV_AUTH_BYPASS: "1",
+      DEV_AUTH_USER_ID: PLAYTEST_AUTH_SESSION.user.id,
+      DEV_AUTH_USERNAME: PLAYTEST_AUTH_SESSION.user.username,
       ...(profileDbPath ? { RENAISS_RPG_DB_PATH: profileDbPath } : {}),
       ...(preferSqliteWalletCards ? { RENAISS_RPG_WALLET_SQLITE_FIRST: "1" } : {})
     },
@@ -122,7 +125,7 @@ function startGameServer(port: number, profileDbPath = "", preferSqliteWalletCar
 async function seedPlaytestWalletCards(profileDbPath: string) {
   process.env.RENAISS_RPG_DB_PATH = profileDbPath;
   const { persistRpgWalletCards } = await import("../apps/server/src/rpg/rpgProfileDb");
-  persistRpgWalletCards(PLAYTEST_WALLET_ADDRESS, [
+  await persistRpgWalletCards(PLAYTEST_WALLET_ADDRESS, [
     playtestCard("playtest-charizard-high", "Charizard-Holo", "Playtest Fire Vault", 881, "Fire"),
     playtestCard("playtest-pikachu-light", "Pikachu-Holo", "Playtest Light Vault", 760, "Light"),
     playtestCard("playtest-gengar-dark", "Gengar Ex", "Playtest Dark Vault", 640, "Dark"),
@@ -1565,8 +1568,8 @@ async function currentLeftPetInfo(page: Page) {
 }
 
 async function installSupportMoveLoadout(page: Page) {
-  await page.evaluate(() => {
-    const storageKey = "renaiss-rpg-progress-v1";
+  await page.evaluate((ownerKey) => {
+    const storageKey = `renaiss-rpg-progress-v1:${ownerKey}`;
     const raw = localStorage.getItem(storageKey);
     const persisted = raw ? JSON.parse(raw) as { state?: Record<string, unknown>; version?: number } : {};
     const state = { ...(persisted.state ?? {}) };
@@ -1593,7 +1596,7 @@ async function installSupportMoveLoadout(page: Page) {
         petMoveLoadouts
       }
     }));
-  });
+  }, `${PLAYTEST_AUTH_SESSION.user.provider}:${PLAYTEST_AUTH_SESSION.user.id}`);
 }
 
 async function openCurrentLeftCommandRow(page: Page, definitionId?: string) {

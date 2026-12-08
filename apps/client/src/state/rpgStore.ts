@@ -1,3 +1,4 @@
+import { playerStorage } from "./playerStorage";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import {
@@ -1016,7 +1017,8 @@ export const useRpgStore = create<RpgStore>()(persist((set, get) => ({
 }), {
   name: RPG_PROGRESS_STORAGE_KEY,
   version: 1,
-  storage: createJSONStorage(() => localStorage),
+  skipHydration: true,
+  storage: createJSONStorage(() => playerStorage),
   partialize: (state): RpgPersistedProgress => ({
     playerName: state.playerName,
     ownedPetIds: state.ownedPetIds,

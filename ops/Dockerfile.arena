@@ -1,0 +1,16 @@
+FROM node:24-bookworm-slim
+ENV PNPM_HOME="/pnpm"
+ENV PATH="$PNPM_HOME:$PATH"
+ENV NODE_ENV=production
+ENV RENAISS_GAME_DAEMON=1
+WORKDIR /app
+
+RUN corepack enable
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY apps/client/package.json apps/client/package.json
+COPY apps/server/package.json apps/server/package.json
+COPY packages/shared/package.json packages/shared/package.json
+RUN pnpm install --frozen-lockfile --prod --filter @renaiss-game/server...
+COPY apps/server/src apps/server/src
+COPY packages/shared/src packages/shared/src
+CMD ["node", "--import", "./apps/server/node_modules/tsx/dist/loader.mjs", "apps/server/src/realtime/runGameWorker.ts"]

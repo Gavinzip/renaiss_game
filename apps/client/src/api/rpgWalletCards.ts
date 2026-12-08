@@ -67,7 +67,7 @@ export interface RpgPetCardLoadoutResponse {
 
 export async function fetchRpgWalletCards(walletAddress: string, force = false) {
   const refreshQuery = force ? "?refresh=1" : "";
-  const response = await fetch(`${gameServerUrl()}/api/rpg/wallet-cards/${encodeURIComponent(walletAddress)}${refreshQuery}`);
+  const response = await fetch(`${gameServerUrl()}/api/rpg/wallet-cards/${encodeURIComponent(walletAddress)}${refreshQuery}`, { credentials: "include" });
   const payload = (await response.json()) as RpgWalletCardsResponse;
   if (!response.ok || !payload.success) {
     throw new Error(payload.error ?? payload.reason ?? "Unable to fetch wallet cards.");
@@ -78,6 +78,7 @@ export async function fetchRpgWalletCards(walletAddress: string, force = false) 
 export async function drawRpgWalletCardSkill(walletAddress: string, cardId: string) {
   const response = await fetch(`${gameServerUrl()}/api/rpg/wallet-cards/${encodeURIComponent(walletAddress)}/draw`, {
     method: "POST",
+    credentials: "include",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ cardId })
   });
@@ -91,6 +92,7 @@ export async function drawRpgWalletCardSkill(walletAddress: string, cardId: stri
 export async function equipRpgWalletCard(walletAddress: string, petId: string, cardId: string) {
   const response = await fetch(`${gameServerUrl()}/api/rpg/pet-card-loadouts/${encodeURIComponent(walletAddress)}/equip`, {
     method: "POST",
+    credentials: "include",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ petId, cardId })
   });
@@ -104,6 +106,7 @@ export async function equipRpgWalletCard(walletAddress: string, petId: string, c
 export async function unequipRpgWalletCard(walletAddress: string, petId: string, cardId: string) {
   const response = await fetch(`${gameServerUrl()}/api/rpg/pet-card-loadouts/${encodeURIComponent(walletAddress)}/unequip`, {
     method: "POST",
+    credentials: "include",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ petId, cardId })
   });

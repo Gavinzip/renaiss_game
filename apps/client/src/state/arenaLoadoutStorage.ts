@@ -1,3 +1,4 @@
+import { playerStorage } from "./playerStorage";
 import {
   CLASS_ORDER,
   getDefaultArenaLoadout,
@@ -23,7 +24,7 @@ export function loadArenaLoadouts(): ArenaLoadouts {
   }
 
   try {
-    const stored = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "null") as
+    const stored = JSON.parse(playerStorage.getItem(STORAGE_KEY) ?? "null") as
       | Partial<Record<ClassId, unknown>>
       | null;
     if (!stored) {
@@ -45,7 +46,7 @@ export function saveArenaLoadouts(loadouts: ArenaLoadouts) {
     return;
   }
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(loadouts));
+    playerStorage.setItem(STORAGE_KEY, JSON.stringify(loadouts));
   } catch {
     // The current session still keeps its configured loadouts in Zustand.
   }

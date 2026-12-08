@@ -1,46 +1,22 @@
-import cors from "cors";
-import { randomUUID } from "node:crypto";
-import express from "express";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { Server } from "socket.io";
-import { ARENA_CONTENT_MANIFEST_V1_SOURCE_SHA256, ARENA_PROTOCOL_V1_SCHEMA_SHA256, CLASS_ORDER, MAP_PROP_TYPES, RPG_ELEMENT_META, RPG_STARTER_PETS, WORLD, drawRpgSkillTicket, getRpgMoveById, getRpgWalletCardElement, isArenaCatalogLoadout, isArenaCatalogLoadoutCompatibleWithTurretKind, isArenaGameMode, isArenaLoadout, isEngineerTurretKind, type AssetsReadyRequest, type ClassId, type Collider, type ClassSwitchRequest, type JoinRequest, type MapProp, type MatchAssetManifest, type MatchPrepareRequest, type RpgVersusJoinRequest, type RpgVersusRematchRequest, type RpgVersusSubmitActions } from "@renaiss-game/shared";
+import { ARENA_CONTENT_MANIFEST_V1_SOURCE_SHA256, ARENA_PROTOCOL_V1_SCHEMA_SHA256, CLASS_ORDER, MAP_PROP_TYPES, WORLD, isArenaCatalogLoadout, isArenaCatalogLoadoutCompatibleWithTurretKind, isArenaGameMode, isArenaLoadout, isEngineerTurretKind, type AssetsReadyRequest, type ClassId, type Collider, type ClassSwitchRequest, type JoinRequest, type MapProp, type MatchAssetManifest, type MatchPrepareRequest, type RpgVersusJoinRequest, type RpgVersusRematchRequest, type RpgVersusSubmitActions } from "@renaiss-game/shared";
 import { loadServerEnv } from "./env";
 import { GameRoom } from "./game/GameRoom";
 import { ArenaMatchRegistry } from "./game/ArenaMatchRegistry";
 import { ArenaInputGuard } from "./game/arenaInputGuard";
 import { buildMatchAssetManifest, requiredPackHashes } from "./game/arenaContentReadiness";
 import { RpgBattleRoomManager } from "./rpg/RpgBattleRoom";
-import { fetchWalletCollectibles, type RpgWalletCollectible } from "./rpg/walletCards";
-import { DEFAULT_RPG_WALLET_ADDRESS, DEFAULT_RPG_WALLET_CARDS } from "./rpg/defaultWalletCards";
-import { installXAuthRoutes, resolveArenaSocketAuthUser, resolveHttpAuthUser } from "./auth/xAuth";
-import { allowedOriginList, isAllowedGameOrigin, resolveCorsOrigin } from "./http/corsPolicy";
-import {
-  bindRpgWalletCardSkill,
-  arenaProgressionOwnerKey,
-  drawArenaSkill,
-  getArenaCatalogLoadouts,
-  getArenaSkillDrawAllowance,
-  equipRpgCardToPet,
-  getArenaUnlockedSkillIds,
-  getRpgCardSkillBindings,
-  getRpgPetCardLoadouts,
-  getStoredRpgWalletCard,
-  getStoredRpgWalletCards,
-  normalizeRpgWalletAddress,
-  persistRpgWalletCards,
-  rpgProfileDbPath,
-  rpgProfileStorageInfo,
-  isArenaCatalogLoadoutUnlocked,
-  isArenaCatalogLoadoutSelectionUnlocked,
-  saveArenaCatalogLoadout,
-  unlockAllArenaSkills,
-  unequipRpgCardFromPet
-} from "./rpg/rpgProfileDb";
+import { resolveArenaSocketAuthUser } from "./auth/xAuth";
+import { createGameHttpApp } from "./http/application";
+import { resolveCorsOrigin } from "./http/corsPolicy";
+import { arenaProgressionOwnerKey, isArenaCatalogLoadoutUnlocked } from "./rpg/rpgProfileDb";
 
 loadServerEnv();
 
 const port = Number(process.env.PORT ?? 8787);
-const app = express();
+const app = createGameHttpApp(readAuthoritativeGameHealth);
 const httpServer = createServer(app);
 const arenaMatches = new ArenaMatchRegistry();
 const arenaInputGuard = new ArenaInputGuard();
@@ -57,8 +33,6 @@ const MAX_PREVIEW_PROPS = 220;
 const RPG_ROOM_SWEEP_MS = 30_000;
 const ARENA_READINESS_TTL_MS = 45_000;
 const ARENA_RECONNECT_GRACE_MS = 20_000;
-const preferSqliteWalletCards = process.env.RENAISS_RPG_WALLET_SQLITE_FIRST === "1";
-const allowDefaultWalletRefresh = process.env.RENAISS_RPG_REFRESH_DEFAULT_WALLET === "1";
 
 interface PendingReadiness {
   readinessId: string;
@@ -81,111 +55,10 @@ interface ArenaSession {
   authUserId: string;
 }
 
-app.use(cors({ origin: resolveCorsOrigin, credentials: true }));
-app.use(express.json({ limit: "1mb" }));
-
-installXAuthRoutes(app);
-
-app.get("/api/arena/skill-collection", (req, res) => {
-  const user = resolveHttpAuthUser(req);
-  if (!user) {
-    res.status(401).json({ success: false, reason: "arena_auth_required" });
-    return;
-  }
-  const ownerKey = arenaProgressionOwnerKey(user.provider, user.id);
-  const allowance = getArenaSkillDrawAllowance(ownerKey);
-  res.json({
-    success: true,
-    unlockedSkillIds: getArenaUnlockedSkillIds(ownerKey),
-    catalogLoadouts: getArenaCatalogLoadouts(ownerKey),
-    ...allowance
-  });
-});
-
-app.post("/api/arena/catalog-loadout", (req, res) => {
-  const requestOrigin = req.get("origin");
-  if (!requestOrigin || !isAllowedGameOrigin(requestOrigin)) {
-    res.status(403).json({ success: false, reason: "arena_catalog_loadout_origin_required" });
-    return;
-  }
-  const user = resolveHttpAuthUser(req);
-  if (!user) {
-    res.status(401).json({ success: false, reason: "arena_auth_required" });
-    return;
-  }
-  if (!isClassId(req.body?.classId) || !isArenaCatalogLoadout(req.body.classId, req.body?.loadout)) {
-    res.status(400).json({ success: false, reason: "invalid_arena_catalog_loadout" });
-    return;
-  }
-  const ownerKey = arenaProgressionOwnerKey(user.provider, user.id);
-  if (!isArenaCatalogLoadoutSelectionUnlocked(ownerKey, req.body.loadout)) {
-    res.status(403).json({ success: false, reason: "arena_catalog_loadout_contains_locked_skill" });
-    return;
-  }
-  res.json({
-    success: true,
-    classId: req.body.classId,
-    loadout: saveArenaCatalogLoadout(ownerKey, req.body.classId, req.body.loadout)
-  });
-});
-
-app.post("/api/arena/skill-draw", (req, res) => {
-  const requestOrigin = req.get("origin");
-  if (!requestOrigin || !isAllowedGameOrigin(requestOrigin)) {
-    res.status(403).json({ success: false, reason: "arena_skill_draw_origin_required" });
-    return;
-  }
-  const user = resolveHttpAuthUser(req);
-  if (!user) {
-    res.status(401).json({ success: false, reason: "arena_auth_required" });
-    return;
-  }
-  if (!isClassId(req.body?.classId)) {
-    res.status(400).json({ success: false, reason: "invalid_arena_class" });
-    return;
-  }
-  const ownerKey = arenaProgressionOwnerKey(user.provider, user.id);
-  const result = drawArenaSkill(ownerKey, req.body.classId);
-  if (result.retryAfterMs > 0) {
-    res.status(429).json({
-      success: false,
-      reason: "arena_skill_draw_cooldown",
-      retryAfterMs: result.retryAfterMs,
-      unlockedSkillIds: result.unlockedSkillIds
-    });
-    return;
-  }
-  res.json({
-    success: true,
-    ...result,
-    catalogLoadouts: getArenaCatalogLoadouts(ownerKey)
-  });
-});
-
-app.post("/api/arena/skill-unlock-all", (req, res) => {
-  const requestOrigin = req.get("origin");
-  if (!requestOrigin || !isAllowedGameOrigin(requestOrigin)) {
-    res.status(403).json({ success: false, reason: "arena_skill_unlock_origin_required" });
-    return;
-  }
-  const user = resolveHttpAuthUser(req);
-  if (!user) {
-    res.status(401).json({ success: false, reason: "arena_auth_required" });
-    return;
-  }
-  const ownerKey = arenaProgressionOwnerKey(user.provider, user.id);
-  res.json({
-    success: true,
-    ...unlockAllArenaSkills(ownerKey),
-    catalogLoadouts: getArenaCatalogLoadouts(ownerKey)
-  });
-});
-
-app.get("/health", (_req, res) => {
+export function readAuthoritativeGameHealth() {
   const freeForAll = arenaMatches.totals("free_for_all");
   const team = arenaMatches.totals("team_3v3");
-  res.json({
-    ok: true,
+  return {
     players: freeForAll.players,
     bots: freeForAll.bots,
     teamPlayers: team.players,
@@ -206,231 +79,8 @@ app.get("/health", (_req, res) => {
       inputSecurity: arenaInputGuard.metrics()
     },
     rpgRooms: rpgRooms.roomCount(),
-    rpgPlayers: rpgRooms.playerCount(),
-    storage: rpgProfileStorageInfo(),
-    cors: {
-      allowedOrigins: allowedOriginList()
-    }
-  });
-});
-
-app.get("/api/rpg/wallet-cards/:walletAddress", async (req, res) => {
-  const wallet = normalizeRpgWalletAddress(req.params.walletAddress);
-  if (isDefaultRpgWallet(wallet) && (!allowDefaultWalletRefresh || req.query.refresh !== "1")) {
-    persistRpgWalletCards(wallet, DEFAULT_RPG_WALLET_CARDS);
-    const stored = getStoredRpgWalletCards(wallet);
-    const cards = stored.cards.length > 0 ? stored.cards : [...DEFAULT_RPG_WALLET_CARDS];
-    res.json({
-      success: true,
-      reason: "default_wallet_fixture_pinned",
-      stale: false,
-      staleReason: null,
-      walletAddress: wallet,
-      source: "default_wallet_fixture",
-      fallbackUsed: false,
-      cached: true,
-      collectibleCount: cards.length,
-      totalFMV: totalWalletFmv(cards),
-      scannedRows: cards.length,
-      collectibles: cards,
-      profileDb: rpgProfileDbPath(),
-      cachedAt: stored.lastSeenAt || Date.now(),
-      cardSkillBindings: getRpgCardSkillBindings(wallet),
-      petCardLoadouts: getRpgPetCardLoadouts(wallet)
-    });
-    return;
-  }
-
-  if (preferSqliteWalletCards) {
-    const stored = getStoredRpgWalletCards(wallet);
-    if (stored.cards.length > 0) {
-      res.json({
-        success: true,
-        reason: "wallet_collection_sqlite_preferred",
-        stale: true,
-        staleReason: "playtest_sqlite_wallet_source",
-        walletAddress: wallet,
-        source: "sqlite_wallet_cards_preferred",
-        fallbackUsed: true,
-        collectibleCount: stored.cards.length,
-        totalFMV: Number(stored.cards.reduce((sum, card) => sum + card.fmvUSD, 0).toFixed(2)),
-        scannedRows: stored.cards.length,
-        collectibles: stored.cards,
-        profileDb: rpgProfileDbPath(),
-        cachedAt: stored.lastSeenAt,
-        cardSkillBindings: getRpgCardSkillBindings(wallet),
-        petCardLoadouts: getRpgPetCardLoadouts(wallet)
-      });
-      return;
-    }
-  }
-
-  const result = await fetchWalletCollectibles(req.params.walletAddress, { force: req.query.refresh === "1" });
-  if (result.success) {
-    persistRpgWalletCards(result.walletAddress, result.collectibles);
-    res.json({
-      ...result,
-      profileDb: rpgProfileDbPath(),
-      cardSkillBindings: getRpgCardSkillBindings(result.walletAddress),
-      petCardLoadouts: getRpgPetCardLoadouts(result.walletAddress)
-    });
-    return;
-  }
-
-  const stored = getStoredRpgWalletCards(wallet);
-  if (stored.cards.length > 0) {
-    res.json({
-      success: true,
-      reason: "wallet_collection_fetch_failed_using_sqlite_cache",
-      stale: true,
-      staleReason: result.error ?? result.reason ?? "wallet_collection_fetch_failed",
-      walletAddress: wallet,
-      source: "sqlite_wallet_cards_cache",
-      fallbackUsed: true,
-      collectibleCount: stored.cards.length,
-      totalFMV: Number(stored.cards.reduce((sum, card) => sum + card.fmvUSD, 0).toFixed(2)),
-      scannedRows: result.scannedRows,
-      collectibles: stored.cards,
-      profileDb: rpgProfileDbPath(),
-      cachedAt: stored.lastSeenAt,
-      cardSkillBindings: getRpgCardSkillBindings(wallet),
-      petCardLoadouts: getRpgPetCardLoadouts(wallet)
-    });
-    return;
-  }
-
-  res.status(502).json({
-    ...result,
-    profileDb: rpgProfileDbPath(),
-    cardSkillBindings: {},
-    petCardLoadouts: {}
-  });
-});
-
-app.post("/api/rpg/wallet-cards/:walletAddress/draw", (req, res) => {
-  const wallet = normalizeRpgWalletAddress(req.params.walletAddress);
-  if (isDefaultRpgWallet(wallet)) {
-    persistRpgWalletCards(wallet, DEFAULT_RPG_WALLET_CARDS);
-  }
-
-  const cardId = typeof req.body?.cardId === "string" ? req.body.cardId.trim() : "";
-  if (!cardId) {
-    res.status(400).json({ success: false, reason: "missing_card_id" });
-    return;
-  }
-
-  const card = getStoredRpgWalletCard(wallet, cardId);
-  if (!card) {
-    res.status(404).json({ success: false, reason: "card_not_synced", message: "Sync wallet cards before drawing this card." });
-    return;
-  }
-
-  const existingMove = getRpgMoveById(getRpgCardSkillBindings(wallet)[cardId]);
-  if (existingMove) {
-    res.json({
-      success: true,
-      alreadyBound: true,
-      cardSkillBindings: getRpgCardSkillBindings(wallet),
-      petCardLoadouts: getRpgPetCardLoadouts(wallet),
-      entry: {
-        id: `${cardId}-${existingMove.id}`,
-        ticketId: walletCardTicketId(card),
-        ticketLabel: walletCardTierLabel(card),
-        createdAt: Date.now(),
-        moves: [existingMove]
-      }
-    });
-    return;
-  }
-
-  const storedCards = getStoredRpgWalletCards(wallet).cards;
-  const result = drawRpgSkillTicket(walletCardTicketId(card), { preferredElement: getRpgWalletCardElement(card, storedCards) });
-  const move = result.moves[0];
-  if (!move) {
-    res.status(500).json({ success: false, reason: "empty_draw_result" });
-    return;
-  }
-
-  const createdAt = Date.now();
-  const cardSkillBindings = bindRpgWalletCardSkill(wallet, cardId, move.id, result.ticket.id);
-  const persistedMove = getRpgMoveById(cardSkillBindings[cardId]) ?? move;
-  res.json({
-    success: true,
-    alreadyBound: false,
-    cardSkillBindings,
-    petCardLoadouts: getRpgPetCardLoadouts(wallet),
-    entry: {
-      id: `${cardId}-${move.id}-${createdAt}`,
-      ticketId: result.ticket.id,
-      ticketLabel: result.ticket.label,
-      createdAt,
-      moves: [persistedMove]
-    }
-  });
-});
-
-app.post("/api/rpg/pet-card-loadouts/:walletAddress/equip", (req, res) => {
-  const wallet = normalizeRpgWalletAddress(req.params.walletAddress);
-  const petId = typeof req.body?.petId === "string" ? req.body.petId.trim() : "";
-  const cardId = typeof req.body?.cardId === "string" ? req.body.cardId.trim() : "";
-  const pet = RPG_STARTER_PETS.find((candidate) => candidate.id === petId);
-  const move = getRpgMoveById(getRpgCardSkillBindings(wallet)[cardId]);
-  if (!pet || !cardId) {
-    res.status(400).json({ success: false, reason: "invalid_pet_or_card" });
-    return;
-  }
-  if (!move) {
-    res.status(400).json({ success: false, reason: "card_skill_not_bound" });
-    return;
-  }
-  if (move.element !== pet.element) {
-    res.status(400).json({
-      success: false,
-      reason: "wrong_pet_element",
-      message: `${move.name} 是${RPG_ELEMENT_META[move.element].label}屬性，只能裝到${RPG_ELEMENT_META[move.element].label}寵物。`
-    });
-    return;
-  }
-  res.json({ success: true, petCardLoadouts: equipRpgCardToPet(wallet, pet.id, cardId, move.element) });
-});
-
-app.post("/api/rpg/pet-card-loadouts/:walletAddress/unequip", (req, res) => {
-  const wallet = normalizeRpgWalletAddress(req.params.walletAddress);
-  const petId = typeof req.body?.petId === "string" ? req.body.petId.trim() : "";
-  const cardId = typeof req.body?.cardId === "string" ? req.body.cardId.trim() : "";
-  if (!petId || !cardId) {
-    res.status(400).json({ success: false, reason: "invalid_pet_or_card" });
-    return;
-  }
-  res.json({ success: true, petCardLoadouts: unequipRpgCardFromPet(wallet, petId, cardId) });
-});
-
-function walletCardTier(card: RpgWalletCollectible): "low" | "middle" | "high" {
-  if (card.fmvUSD >= 500) return "high";
-  if (card.fmvUSD >= 100) return "middle";
-  return "low";
-}
-
-function walletCardTicketId(card: RpgWalletCollectible) {
-  const tier = walletCardTier(card);
-  if (tier === "high") return "ticket_ultimate_card";
-  if (tier === "middle") return "ticket_intermediate_card";
-  return "ticket_basic_card";
-}
-
-function walletCardTierLabel(card: RpgWalletCollectible) {
-  const tier = walletCardTier(card);
-  if (tier === "high") return "高階技能卡券";
-  if (tier === "middle") return "中階技能卡券";
-  return "初階技能卡券";
-}
-
-function isDefaultRpgWallet(walletAddress: string) {
-  return normalizeRpgWalletAddress(walletAddress) === DEFAULT_RPG_WALLET_ADDRESS;
-}
-
-function totalWalletFmv(cards: readonly RpgWalletCollectible[]) {
-  return Number(cards.reduce((sum, card) => sum + card.fmvUSD, 0).toFixed(2));
+    rpgPlayers: rpgRooms.playerCount()
+  };
 }
 
 const io = new Server(httpServer, {
@@ -447,7 +97,7 @@ io.on("connection", (socket) => {
     if (arenaAuthUser && typeof acknowledge === "function") acknowledge();
   });
 
-  socket.on("prepare_match", (request: Partial<MatchPrepareRequest> = {}) => {
+  socket.on("prepare_match", async (request: Partial<MatchPrepareRequest> = {}) => {
     if (!arenaAuthUser) {
       socket.emit("assets_ready_error", { message: "Arena authentication is required." });
       return;
@@ -457,7 +107,16 @@ io.on("connection", (socket) => {
       return;
     }
     const ownerKey = arenaProgressionOwnerKey(arenaAuthUser.provider, arenaAuthUser.id);
-    if (!isArenaCatalogLoadoutUnlocked(ownerKey, request.join.catalogLoadout)) {
+    let unlocked: boolean;
+    try {
+      unlocked = await isArenaCatalogLoadoutUnlocked(ownerKey, request.join.catalogLoadout);
+    } catch (error) {
+      console.error("Arena loadout lookup failed", error);
+      socket.emit("assets_ready_error", { message: "Arena progression is temporarily unavailable." });
+      return;
+    }
+    if (!socket.connected) return;
+    if (!unlocked) {
       socket.emit("assets_ready_error", { message: "Arena loadout contains a locked or empty skill." });
       return;
     }
@@ -590,7 +249,7 @@ io.on("connection", (socket) => {
     if (room && acceptedInput) room.setHumanInput(socket.id, acceptedInput);
   });
 
-  socket.on("switch_class", (request: Partial<ClassSwitchRequest> = {}) => {
+  socket.on("switch_class", async (request: Partial<ClassSwitchRequest> = {}) => {
     if (
       !isClassId(request.classId) ||
       !isArenaLoadout(request.loadout) ||
@@ -612,7 +271,16 @@ io.on("connection", (socket) => {
       return;
     }
     const ownerKey = arenaProgressionOwnerKey(arenaAuthUser.provider, arenaAuthUser.id);
-    if (!isArenaCatalogLoadoutUnlocked(ownerKey, request.catalogLoadout)) {
+    let unlocked: boolean;
+    try {
+      unlocked = await isArenaCatalogLoadoutUnlocked(ownerKey, request.catalogLoadout);
+    } catch (error) {
+      console.error("Arena loadout lookup failed", error);
+      socket.emit("switch_class_error", { message: "Arena progression is temporarily unavailable." });
+      return;
+    }
+    if (!socket.connected) return;
+    if (!unlocked) {
       socket.emit("switch_class_error", { message: "Class loadout contains a locked or empty skill." });
       return;
     }
@@ -630,7 +298,7 @@ io.on("connection", (socket) => {
 
   socket.on("rpg_create_room", (request: Partial<RpgVersusJoinRequest> = {}) => {
     try {
-      const sessionId = normalizeRpgSessionId(request.sessionId);
+      const sessionId = rpgPlayerSessionId(request.sessionId, arenaAuthUser);
       if (!sessionId) {
         socket.emit("rpg_error", { message: "Missing RPG session. Please reopen the gym room." });
         return;
@@ -644,7 +312,7 @@ io.on("connection", (socket) => {
   });
 
   socket.on("rpg_join_room", (request: Partial<RpgVersusJoinRequest> = {}) => {
-    const sessionId = normalizeRpgSessionId(request.sessionId);
+    const sessionId = rpgPlayerSessionId(request.sessionId, arenaAuthUser);
     if (!sessionId) {
       socket.emit("rpg_error", { message: "Missing RPG session. Please reopen the gym room." });
       return;
@@ -746,9 +414,18 @@ setInterval(() => {
   }
 }, 1_000);
 
-httpServer.listen(port, () => {
-  console.log(`Renaiss Arena server listening on http://localhost:${port}`);
-});
+export function startGameServer(host?: string) {
+  return new Promise<void>((resolve, reject) => {
+    httpServer.once("error", reject);
+    httpServer.listen(port, host, () => {
+      httpServer.off("error", reject);
+      console.log(`Renaiss Arena server listening on http://localhost:${port}`);
+      resolve();
+    });
+  });
+}
+
+if (process.env.RENAISS_GAME_DAEMON !== "1") await startGameServer();
 
 function tryFinalizeReadiness(pending: PendingReadiness) {
   for (const participantId of pending.participantSocketIds) {
@@ -1041,10 +718,11 @@ function isClassId(value: unknown): value is ClassId {
   return typeof value === "string" && CLASS_ORDER.includes(value as ClassId);
 }
 
-function normalizeRpgSessionId(sessionId: unknown) {
-  if (typeof sessionId !== "string") return null;
+function rpgPlayerSessionId(sessionId: unknown, user: ReturnType<typeof resolveArenaSocketAuthUser>) {
+  if (!user || typeof sessionId !== "string") return null;
   const normalized = sessionId.trim().replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
-  return normalized.length >= 16 ? normalized : null;
+  if (normalized.length < 16) return null;
+  return createHash("sha256").update(JSON.stringify([user.provider, user.id, normalized])).digest("hex");
 }
 
 function emitRpgState(socketId: string) {

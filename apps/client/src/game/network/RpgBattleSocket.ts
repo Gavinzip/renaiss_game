@@ -1,3 +1,4 @@
+import { playerStorage } from "../../state/playerStorage";
 import type { RpgBattleAction, RpgVersusJoinAccepted, RpgVersusJoinRequest, RpgVersusRematchRequest, RpgVersusSnapshot, RpgVersusSubmitActions } from "@renaiss-game/shared";
 import { io, type Socket } from "socket.io-client";
 import { gameServerUrl } from "../../api/gameServer";
@@ -116,9 +117,9 @@ export class RpgBattleSocket {
 }
 
 function readOrCreateRpgVersusSessionId() {
-  const stored = window.localStorage.getItem(RPG_VERSUS_SESSION_KEY);
+  const stored = playerStorage.getItem(RPG_VERSUS_SESSION_KEY);
   if (stored && /^[A-Za-z0-9_-]{16,64}$/.test(stored)) return stored;
   const next = crypto.randomUUID().replace(/-/g, "");
-  window.localStorage.setItem(RPG_VERSUS_SESSION_KEY, next);
+  playerStorage.setItem(RPG_VERSUS_SESSION_KEY, next);
   return next;
 }

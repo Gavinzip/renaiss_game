@@ -1,4 +1,3 @@
-import { DatabaseSync } from "node:sqlite";
 import {
   ARENA_LOADOUT_SLOTS,
   ARENA_SKILL_CATALOG,
@@ -14,100 +13,12 @@ import {
   type ClassId,
   type RpgElement
 } from "@renaiss-game/shared";
-import { loadServerEnv } from "../env";
-import { ensureParentDirectory, renaissGameStorageInfo, resolveRpgProfileDbPath, warnIfProductionDataVolumeMissing } from "../storagePaths";
+import { profileDatabase as db } from "../db/profileDatabase";
 import { drawWeightedArenaSkill } from "./arenaSkillDrawPolicy";
 import type { RpgWalletCollectible } from "./walletCards";
 
-loadServerEnv();
-
-const dbPath = resolveRpgProfileDbPath();
-ensureParentDirectory(dbPath);
-warnIfProductionDataVolumeMissing(dbPath);
-
-const db = new DatabaseSync(dbPath);
 const ARENA_SKILL_DRAW_MIN_INTERVAL_MS = 5_500;
 export const ARENA_SKILL_DRAW_LIMIT = 40;
-db.exec("PRAGMA journal_mode = WAL");
-db.exec("PRAGMA foreign_keys = ON");
-db.exec("PRAGMA busy_timeout = 5000");
-db.exec(`
-  CREATE TABLE IF NOT EXISTS rpg_profiles (
-    wallet_address TEXT PRIMARY KEY,
-    player_name TEXT NOT NULL DEFAULT 'GUEST_2AC1',
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS rpg_wallet_cards (
-    wallet_address TEXT NOT NULL,
-    card_id TEXT NOT NULL,
-    token_id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    pokemon_name TEXT NOT NULL,
-    set_name TEXT NOT NULL,
-    card_number TEXT NOT NULL,
-    year TEXT NOT NULL,
-    language TEXT NOT NULL,
-    fmv_usd REAL NOT NULL,
-    image_url TEXT NOT NULL,
-    card_json TEXT NOT NULL,
-    first_seen_at INTEGER NOT NULL,
-    last_seen_at INTEGER NOT NULL,
-    PRIMARY KEY (wallet_address, card_id)
-  );
-
-  CREATE TABLE IF NOT EXISTS rpg_wallet_card_skill_bindings (
-    wallet_address TEXT NOT NULL,
-    card_id TEXT NOT NULL,
-    move_id TEXT NOT NULL,
-    ticket_id TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    PRIMARY KEY (wallet_address, card_id),
-    FOREIGN KEY (wallet_address, card_id)
-      REFERENCES rpg_wallet_cards(wallet_address, card_id)
-      ON DELETE CASCADE
-  );
-
-  CREATE TABLE IF NOT EXISTS rpg_pet_card_loadouts (
-    wallet_address TEXT NOT NULL,
-    pet_id TEXT NOT NULL,
-    card_id TEXT NOT NULL,
-    slot_index INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (wallet_address, pet_id, card_id),
-    UNIQUE (wallet_address, pet_id, slot_index),
-    FOREIGN KEY (wallet_address, card_id)
-      REFERENCES rpg_wallet_cards(wallet_address, card_id)
-      ON DELETE CASCADE
-  );
-
-  CREATE TABLE IF NOT EXISTS arena_skill_unlocks (
-    owner_key TEXT NOT NULL,
-    skill_id TEXT NOT NULL,
-    class_id TEXT NOT NULL,
-    unlocked_at INTEGER NOT NULL,
-    PRIMARY KEY (owner_key, skill_id)
-  );
-
-  CREATE INDEX IF NOT EXISTS arena_skill_unlocks_owner_class
-    ON arena_skill_unlocks (owner_key, class_id, unlocked_at);
-
-  CREATE TABLE IF NOT EXISTS arena_skill_draw_state (
-    owner_key TEXT PRIMARY KEY,
-    last_draw_at INTEGER NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS arena_catalog_loadouts (
-    owner_key TEXT NOT NULL,
-    class_id TEXT NOT NULL,
-    skill_q TEXT,
-    skill_e TEXT,
-    skill_r TEXT,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (owner_key, class_id)
-  );
-`);
 
 interface BindingRow {
   card_id: string;
@@ -125,7 +36,7 @@ interface CardRow {
 
 interface StoredCardRow {
   card_json: string;
-  last_seen_at: number;
+  last_seen_at: number | string;
 }
 
 interface ArenaSkillUnlockRow {
@@ -133,7 +44,7 @@ interface ArenaSkillUnlockRow {
 }
 
 interface ArenaSkillDrawStateRow {
-  last_draw_at: number;
+  last_draw_at: number | string;
 }
 
 interface ArenaCatalogLoadoutRow {
@@ -147,27 +58,16 @@ function now() {
   return Date.now();
 }
 
-function runTransaction(fn: () => void) {
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    fn();
-    db.exec("COMMIT");
-  } catch (error) {
-    db.exec("ROLLBACK");
-    throw error;
-  }
-}
-
 export function normalizeRpgWalletAddress(walletAddress: unknown) {
   return String(walletAddress || "").trim().toLowerCase();
 }
 
 export function rpgProfileDbPath() {
-  return dbPath;
+  return db.label;
 }
 
 export function rpgProfileStorageInfo() {
-  return renaissGameStorageInfo(dbPath);
+  return db.health();
 }
 
 export function arenaProgressionOwnerKey(provider: "x" | "dev", userId: string) {
@@ -176,31 +76,31 @@ export function arenaProgressionOwnerKey(provider: "x" | "dev", userId: string) 
   return `arena-v3:${provider}:${normalizedUserId}`;
 }
 
-export function getArenaUnlockedSkillIds(ownerKey: string): ArenaCatalogSkillId[] {
-  const rows = db.prepare(`
+export async function getArenaUnlockedSkillIds(ownerKey: string, query = db.query): Promise<ArenaCatalogSkillId[]> {
+  const rows = await query<ArenaSkillUnlockRow>(`
     SELECT skill_id
     FROM arena_skill_unlocks
-    WHERE owner_key = ?
+    WHERE owner_key = $1
     ORDER BY unlocked_at ASC, skill_id ASC
-  `).all(ownerKey) as unknown as ArenaSkillUnlockRow[];
+  `, ownerKey);
   return rows.map((row) => row.skill_id as ArenaCatalogSkillId);
 }
 
-export function getArenaSkillDrawAllowance(ownerKey: string) {
-  const drawsUsed = getArenaUnlockedSkillIds(ownerKey).length;
+export async function getArenaSkillDrawAllowance(ownerKey: string, query = db.query) {
+  const drawsUsed = (await getArenaUnlockedSkillIds(ownerKey, query)).length;
   return {
     drawLimit: ARENA_SKILL_DRAW_LIMIT,
     drawsRemaining: Math.max(0, ARENA_SKILL_DRAW_LIMIT - drawsUsed)
   };
 }
 
-export function getArenaCatalogLoadouts(ownerKey: string): ArenaCatalogLoadouts {
+export async function getArenaCatalogLoadouts(ownerKey: string): Promise<ArenaCatalogLoadouts> {
   const loadouts = createEmptyArenaCatalogLoadouts();
-  const rows = db.prepare(`
+  const rows = await db.query<ArenaCatalogLoadoutRow>(`
     SELECT class_id, skill_q, skill_e, skill_r
     FROM arena_catalog_loadouts
-    WHERE owner_key = ?
-  `).all(ownerKey) as unknown as ArenaCatalogLoadoutRow[];
+    WHERE owner_key = $1
+  `, ownerKey);
   for (const row of rows) {
     if (!CLASS_ORDER.includes(row.class_id)) continue;
     loadouts[row.class_id] = {
@@ -212,21 +112,21 @@ export function getArenaCatalogLoadouts(ownerKey: string): ArenaCatalogLoadouts 
   return loadouts;
 }
 
-export function saveArenaCatalogLoadout(
+export async function saveArenaCatalogLoadout(
   ownerKey: string,
   classId: ClassId,
   loadout: ArenaCatalogLoadout
 ) {
-  db.prepare(`
+  await db.query(`
     INSERT INTO arena_catalog_loadouts (
       owner_key, class_id, skill_q, skill_e, skill_r, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?)
+    ) VALUES ($1, $2, $3, $4, $5, $6)
     ON CONFLICT(owner_key, class_id) DO UPDATE SET
       skill_q = excluded.skill_q,
       skill_e = excluded.skill_e,
       skill_r = excluded.skill_r,
       updated_at = excluded.updated_at
-  `).run(
+  `,
     ownerKey,
     classId,
     loadout.skillQ,
@@ -234,89 +134,88 @@ export function saveArenaCatalogLoadout(
     loadout.skillR,
     now()
   );
-  return getArenaCatalogLoadouts(ownerKey)[classId];
+  return (await getArenaCatalogLoadouts(ownerKey))[classId];
 }
 
-export function drawArenaSkill(ownerKey: string, classId: ClassId) {
-  let drawnSkill: ArenaCatalogSkill | null = null;
-  let classComplete = false;
-  let drawLimitReached = false;
-  let retryAfterMs = 0;
-  runTransaction(() => {
-    const owned = new Set(getArenaUnlockedSkillIds(ownerKey));
-    if (owned.size >= ARENA_SKILL_DRAW_LIMIT) {
-      drawLimitReached = true;
-      return;
-    }
+export async function drawArenaSkill(ownerKey: string, classId: ClassId) {
+  return db.transaction(ownerKey, async (query) => {
+    const unlockedSkillIds = await getArenaUnlockedSkillIds(ownerKey, query);
+    const owned = new Set(unlockedSkillIds);
     const candidates = getArenaCatalogSkillsForClass(classId).filter((skill) => !owned.has(skill.id));
-    if (candidates.length === 0) {
-      classComplete = true;
-      return;
+    const drawLimitReached = owned.size >= ARENA_SKILL_DRAW_LIMIT;
+    const classComplete = !drawLimitReached && candidates.length === 0;
+    let skill: ArenaCatalogSkill | null = null;
+    let retryAfterMs = 0;
+
+    if (!drawLimitReached && !classComplete) {
+      const [drawState] = await query<ArenaSkillDrawStateRow>(
+        "SELECT last_draw_at FROM arena_skill_draw_state WHERE owner_key = $1", ownerKey
+      );
+      const timestamp = now();
+      retryAfterMs = Math.max(0, ARENA_SKILL_DRAW_MIN_INTERVAL_MS - (timestamp - Number(drawState?.last_draw_at ?? 0)));
+      if (!retryAfterMs) {
+        skill = drawWeightedArenaSkill(candidates);
+        if (skill) {
+          await query(
+            "INSERT INTO arena_skill_unlocks (owner_key, skill_id, class_id, unlocked_at) VALUES ($1, $2, $3, $4)",
+            ownerKey, skill.id, classId, timestamp
+          );
+          await query(`
+            INSERT INTO arena_skill_draw_state (owner_key, last_draw_at) VALUES ($1, $2)
+            ON CONFLICT(owner_key) DO UPDATE SET last_draw_at = excluded.last_draw_at
+          `, ownerKey, timestamp);
+        }
+      }
     }
-    const timestamp = now();
-    const drawState = db.prepare(`
-      SELECT last_draw_at
-      FROM arena_skill_draw_state
-      WHERE owner_key = ?
-    `).get(ownerKey) as ArenaSkillDrawStateRow | undefined;
-    retryAfterMs = Math.max(0, ARENA_SKILL_DRAW_MIN_INTERVAL_MS - (timestamp - (drawState?.last_draw_at ?? 0)));
-    if (retryAfterMs > 0) return;
-    drawnSkill = drawWeightedArenaSkill(candidates);
-    if (!drawnSkill) return;
-    db.prepare(`
-      INSERT INTO arena_skill_unlocks (owner_key, skill_id, class_id, unlocked_at)
-      VALUES (?, ?, ?, ?)
-    `).run(ownerKey, drawnSkill.id, classId, timestamp);
-    db.prepare(`
-      INSERT INTO arena_skill_draw_state (owner_key, last_draw_at)
-      VALUES (?, ?)
-      ON CONFLICT(owner_key) DO UPDATE SET last_draw_at = excluded.last_draw_at
-    `).run(ownerKey, timestamp);
+
+    const unlocked = skill ? await getArenaUnlockedSkillIds(ownerKey, query) : unlockedSkillIds;
+    return {
+      skill,
+      unlockedSkillIds: unlocked,
+      classComplete,
+      drawLimitReached,
+      drawLimit: ARENA_SKILL_DRAW_LIMIT,
+      drawsRemaining: Math.max(0, ARENA_SKILL_DRAW_LIMIT - unlocked.length),
+      retryAfterMs
+    };
   });
-  const allowance = getArenaSkillDrawAllowance(ownerKey);
-  return {
-    skill: drawnSkill,
-    unlockedSkillIds: getArenaUnlockedSkillIds(ownerKey),
-    classComplete,
-    drawLimitReached,
-    ...allowance,
-    retryAfterMs
-  };
 }
 
-export function unlockAllArenaSkills(ownerKey: string) {
-  runTransaction(() => {
-    const insert = db.prepare(`
-      INSERT OR IGNORE INTO arena_skill_unlocks (owner_key, skill_id, class_id, unlocked_at)
-      VALUES (?, ?, ?, ?)
-    `);
+export async function unlockAllArenaSkills(ownerKey: string) {
+  return db.transaction(ownerKey, async (query) => {
     const timestamp = now();
-    ARENA_SKILL_CATALOG.filter((skill) => !skill.core).forEach((skill, index) => {
-      insert.run(ownerKey, skill.id, skill.classId, timestamp + index);
-    });
+    const skills = ARENA_SKILL_CATALOG.filter((skill) => !skill.core);
+    for (const [index, skill] of skills.entries()) {
+      await query(
+        "INSERT INTO arena_skill_unlocks (owner_key, skill_id, class_id, unlocked_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        ownerKey, skill.id, skill.classId, timestamp + index
+      );
+    }
+    const unlockedSkillIds = await getArenaUnlockedSkillIds(ownerKey, query);
+    return {
+      unlockedSkillIds,
+      drawLimit: ARENA_SKILL_DRAW_LIMIT,
+      drawsRemaining: Math.max(0, ARENA_SKILL_DRAW_LIMIT - unlockedSkillIds.length)
+    };
   });
-  return {
-    unlockedSkillIds: getArenaUnlockedSkillIds(ownerKey),
-    ...getArenaSkillDrawAllowance(ownerKey)
-  };
 }
 
-export function isArenaCatalogLoadoutUnlocked(
+export async function isArenaCatalogLoadoutUnlocked(
   ownerKey: string,
   loadout: ArenaCatalogLoadout
 ) {
-  const owned = new Set(getArenaUnlockedSkillIds(ownerKey));
+  const owned = new Set(await getArenaUnlockedSkillIds(ownerKey));
   return ARENA_LOADOUT_SLOTS.every((slot) => {
     const skillId = loadout[slot];
     return typeof skillId === "string" && owned.has(skillId);
   });
 }
 
-export function isArenaCatalogLoadoutSelectionUnlocked(
+export async function isArenaCatalogLoadoutSelectionUnlocked(
   ownerKey: string,
   loadout: ArenaCatalogLoadout
 ) {
-  const owned = new Set(getArenaUnlockedSkillIds(ownerKey));
+  const owned = new Set(await getArenaUnlockedSkillIds(ownerKey));
   return ARENA_LOADOUT_SLOTS.every((slot) => {
     const skillId = loadout[slot];
     return skillId === null || owned.has(skillId);
@@ -327,21 +226,20 @@ export function walletCardKey(card: Pick<RpgWalletCollectible, "tokenId" | "id">
   return card.tokenId || card.id;
 }
 
-export function ensureRpgProfile(walletAddress: string, playerName = "GUEST_2AC1") {
+export async function ensureRpgProfile(walletAddress: string, playerName = "GUEST_2AC1", query = db.query) {
   const wallet = normalizeRpgWalletAddress(walletAddress);
   const timestamp = now();
-  db.prepare(`
+  await query(`
     INSERT INTO rpg_profiles (wallet_address, player_name, created_at, updated_at)
-    VALUES (?, ?, ?, ?)
+    VALUES ($1, $2, $3, $4)
     ON CONFLICT(wallet_address) DO UPDATE SET updated_at = excluded.updated_at
-  `).run(wallet, playerName, timestamp, timestamp);
+  `, wallet, playerName, timestamp, timestamp);
 }
 
-export function persistRpgWalletCards(walletAddress: string, cards: readonly RpgWalletCollectible[]) {
+export async function persistRpgWalletCards(walletAddress: string, cards: readonly RpgWalletCollectible[]) {
   const wallet = normalizeRpgWalletAddress(walletAddress);
-  ensureRpgProfile(wallet);
   const timestamp = now();
-  const statement = db.prepare(`
+  const cardUpsert = `
     INSERT INTO rpg_wallet_cards (
       wallet_address,
       card_id,
@@ -358,7 +256,7 @@ export function persistRpgWalletCards(walletAddress: string, cards: readonly Rpg
       first_seen_at,
       last_seen_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES __CARD_VALUES__
     ON CONFLICT(wallet_address, card_id) DO UPDATE SET
       token_id = excluded.token_id,
       name = excluded.name,
@@ -371,35 +269,33 @@ export function persistRpgWalletCards(walletAddress: string, cards: readonly Rpg
       image_url = excluded.image_url,
       card_json = excluded.card_json,
       last_seen_at = excluded.last_seen_at
-  `);
+  `;
 
-  runTransaction(() => {
+  await db.transaction(wallet, async (query) => {
+    await ensureRpgProfile(wallet, "GUEST_2AC1", query);
+    const byId = new Map<string, RpgWalletCollectible>();
     for (const card of cards) {
       const cardId = walletCardKey(card);
-      if (!cardId) continue;
-      statement.run(
-        wallet,
-        cardId,
-        card.tokenId,
-        card.name,
-        card.pokemonName,
-        card.setName,
-        card.cardNumber,
-        card.year,
-        card.language,
-        card.fmvUSD,
-        card.imageUrl,
-        JSON.stringify(card),
-        timestamp,
-        timestamp
+      if (cardId) byId.set(cardId, card);
+    }
+    const entries = [...byId];
+    const batchSize = 100;
+    for (let offset = 0; offset < entries.length; offset += batchSize) {
+      const params = entries.slice(offset, offset + batchSize).map(([cardId, card]) => [
+        wallet, cardId, card.tokenId, card.name, card.pokemonName, card.setName, card.cardNumber,
+        card.year, card.language, card.fmvUSD, card.imageUrl, JSON.stringify(card), timestamp, timestamp
+      ]);
+      const values = params.map((row, index) =>
+        "(" + row.map((_, column) => "$" + (index * row.length + column + 1)).join(", ") + ")"
       );
+      await query(cardUpsert.replace("__CARD_VALUES__", values.join(", ")), ...params.flat());
     }
   });
 }
 
-export function getStoredRpgWalletCard(walletAddress: string, cardId: string) {
+export async function getStoredRpgWalletCard(walletAddress: string, cardId: string) {
   const wallet = normalizeRpgWalletAddress(walletAddress);
-  const row = db.prepare("SELECT card_json FROM rpg_wallet_cards WHERE wallet_address = ? AND card_id = ?").get(wallet, cardId) as CardRow | undefined;
+  const row = (await db.query<CardRow>("SELECT card_json FROM rpg_wallet_cards WHERE wallet_address = $1 AND card_id = $2", wallet, cardId))[0];
   if (!row?.card_json) return null;
   try {
     return JSON.parse(row.card_json) as RpgWalletCollectible;
@@ -408,14 +304,14 @@ export function getStoredRpgWalletCard(walletAddress: string, cardId: string) {
   }
 }
 
-export function getStoredRpgWalletCards(walletAddress: string) {
+export async function getStoredRpgWalletCards(walletAddress: string) {
   const wallet = normalizeRpgWalletAddress(walletAddress);
-  const rows = db.prepare(`
+  const rows = await db.query<StoredCardRow>(`
     SELECT card_json, last_seen_at
     FROM rpg_wallet_cards
-    WHERE wallet_address = ?
-    ORDER BY fmv_usd DESC, name COLLATE NOCASE ASC
-  `).all(wallet) as unknown as StoredCardRow[];
+    WHERE wallet_address = $1
+    ORDER BY fmv_usd DESC, LOWER(name) ASC
+  `, wallet);
   const cards: RpgWalletCollectible[] = [];
   let lastSeenAt = 0;
   for (const row of rows) {
@@ -429,9 +325,9 @@ export function getStoredRpgWalletCards(walletAddress: string) {
   return { cards, lastSeenAt };
 }
 
-export function getRpgCardSkillBindings(walletAddress: string) {
+export async function getRpgCardSkillBindings(ownerKey: string, walletAddress: string, query = db.query) {
   const wallet = normalizeRpgWalletAddress(walletAddress);
-  const rows = db.prepare("SELECT card_id, move_id FROM rpg_wallet_card_skill_bindings WHERE wallet_address = ?").all(wallet) as unknown as BindingRow[];
+  const rows = await query<BindingRow>("SELECT card_id, move_id FROM rpg_player_card_skill_bindings WHERE owner_key = $1 AND wallet_address = $2", ownerKey, wallet);
   const bindings: Record<string, string> = {};
   for (const row of rows) {
     if (getRpgMoveById(row.move_id)) bindings[row.card_id] = row.move_id;
@@ -439,15 +335,15 @@ export function getRpgCardSkillBindings(walletAddress: string) {
   return bindings;
 }
 
-export function getRpgPetCardLoadouts(walletAddress: string) {
+export async function getRpgPetCardLoadouts(ownerKey: string, walletAddress: string, query = db.query) {
   const wallet = normalizeRpgWalletAddress(walletAddress);
-  const bindings = getRpgCardSkillBindings(wallet);
-  const rows = db.prepare(`
+  const bindings = await getRpgCardSkillBindings(ownerKey, wallet, query);
+  const rows = await query<PetLoadoutRow>(`
     SELECT pet_id, card_id
-    FROM rpg_pet_card_loadouts
-    WHERE wallet_address = ?
+    FROM rpg_player_pet_card_loadouts
+    WHERE owner_key = $1 AND wallet_address = $2
     ORDER BY pet_id, slot_index
-  `).all(wallet) as unknown as PetLoadoutRow[];
+  `, ownerKey, wallet);
   const loadouts: Record<string, string[]> = {};
   for (const pet of RPG_STARTER_PETS) {
     loadouts[pet.id] = [];
@@ -461,49 +357,50 @@ export function getRpgPetCardLoadouts(walletAddress: string) {
   return loadouts;
 }
 
-export function bindRpgWalletCardSkill(walletAddress: string, cardId: string, moveId: string, ticketId: string) {
+export async function bindRpgWalletCardSkill(ownerKey: string, walletAddress: string, cardId: string, moveId: string, ticketId: string) {
   const wallet = normalizeRpgWalletAddress(walletAddress);
   const timestamp = now();
-  db.prepare(`
-    INSERT INTO rpg_wallet_card_skill_bindings (wallet_address, card_id, move_id, ticket_id, created_at)
-    VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(wallet_address, card_id) DO NOTHING
-  `).run(wallet, cardId, moveId, ticketId, timestamp);
-  return getRpgCardSkillBindings(wallet);
+  const inserted = await db.query(`
+    INSERT INTO rpg_player_card_skill_bindings (owner_key, wallet_address, card_id, move_id, ticket_id, created_at)
+    VALUES ($1, $2, $3, $4, $5, $6)
+    ON CONFLICT(owner_key, wallet_address, card_id) DO NOTHING RETURNING card_id
+  `, ownerKey, wallet, cardId, moveId, ticketId, timestamp);
+  return { alreadyBound: inserted.length === 0, cardSkillBindings: await getRpgCardSkillBindings(ownerKey, wallet) };
 }
 
-export function equipRpgCardToPet(walletAddress: string, petId: string, cardId: string, expectedElement: RpgElement, maxCards = 5) {
+export async function equipRpgCardToPet(ownerKey: string, walletAddress: string, petId: string, cardId: string, expectedElement: RpgElement, maxCards = 5) {
   const wallet = normalizeRpgWalletAddress(walletAddress);
   const pet = RPG_STARTER_PETS.find((candidate) => candidate.id === petId);
   if (!pet) throw new Error("unknown_pet");
   if (pet.element !== expectedElement) throw new Error("wrong_pet_element");
 
-  const timestamp = now();
-  const currentRows = db.prepare(`
-    SELECT card_id
-    FROM rpg_pet_card_loadouts
-    WHERE wallet_address = ? AND pet_id = ?
-    ORDER BY slot_index
-  `).all(wallet, pet.id) as Array<{ card_id: string }>;
+  return db.transaction(`rpg:${ownerKey}:${wallet}`, async (query) => {
+    const timestamp = now();
+    const rows = await query<{ card_id: string }>(`
+      SELECT card_id
+      FROM rpg_player_pet_card_loadouts
+      WHERE owner_key = $1 AND wallet_address = $2 AND pet_id = $3
+      ORDER BY slot_index
+    `, ownerKey, wallet, pet.id);
+    const next = rows.map((row) => row.card_id).filter((id) => id !== cardId);
+    next.push(cardId);
 
-  const next = currentRows.map((row) => row.card_id).filter((id) => id !== cardId);
-  next.push(cardId);
-  const trimmed = next.slice(-maxCards);
-
-  runTransaction(() => {
-    db.prepare("DELETE FROM rpg_pet_card_loadouts WHERE wallet_address = ? AND card_id = ?").run(wallet, cardId);
-    db.prepare("DELETE FROM rpg_pet_card_loadouts WHERE wallet_address = ? AND pet_id = ?").run(wallet, pet.id);
-    const insert = db.prepare(`
-      INSERT INTO rpg_pet_card_loadouts (wallet_address, pet_id, card_id, slot_index, updated_at)
-      VALUES (?, ?, ?, ?, ?)
-    `);
-    trimmed.forEach((id, index) => insert.run(wallet, pet.id, id, index, timestamp));
+    await query("DELETE FROM rpg_player_pet_card_loadouts WHERE owner_key = $1 AND wallet_address = $2 AND card_id = $3", ownerKey, wallet, cardId);
+    await query("DELETE FROM rpg_player_pet_card_loadouts WHERE owner_key = $1 AND wallet_address = $2 AND pet_id = $3", ownerKey, wallet, pet.id);
+    for (const [index, id] of next.slice(-maxCards).entries()) {
+      await query(`
+        INSERT INTO rpg_player_pet_card_loadouts (owner_key, wallet_address, pet_id, card_id, slot_index, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6)
+      `, ownerKey, wallet, pet.id, id, index, timestamp);
+    }
+    return getRpgPetCardLoadouts(ownerKey, wallet, query);
   });
-  return getRpgPetCardLoadouts(wallet);
 }
 
-export function unequipRpgCardFromPet(walletAddress: string, petId: string, cardId: string) {
+export async function unequipRpgCardFromPet(ownerKey: string, walletAddress: string, petId: string, cardId: string) {
   const wallet = normalizeRpgWalletAddress(walletAddress);
-  db.prepare("DELETE FROM rpg_pet_card_loadouts WHERE wallet_address = ? AND pet_id = ? AND card_id = ?").run(wallet, petId, cardId);
-  return getRpgPetCardLoadouts(wallet);
+  return db.transaction(`rpg:${ownerKey}:${wallet}`, async (query) => {
+    await query("DELETE FROM rpg_player_pet_card_loadouts WHERE owner_key = $1 AND wallet_address = $2 AND pet_id = $3 AND card_id = $4", ownerKey, wallet, petId, cardId);
+    return getRpgPetCardLoadouts(ownerKey, wallet, query);
+  });
 }

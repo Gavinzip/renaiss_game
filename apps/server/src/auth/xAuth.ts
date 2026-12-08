@@ -1,12 +1,8 @@
 import crypto from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { Express, Request, Response } from "express";
-
-interface XOAuthStateRecord {
-  codeVerifier: string;
-  returnTo: string;
-  createdAt: number;
-}
+import { profileDatabase } from "../db/profileDatabase";
+import { isAllowedGameOrigin } from "../http/corsPolicy";
 
 interface XSessionPayload {
   provider: "x";
@@ -39,7 +35,8 @@ const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
 const ARENA_SOCKET_TICKET_MAX_AGE_MS = 15 * 60 * 1000;
 const OAUTH_STATE_MAX_AGE_MS = 10 * 60 * 1000;
 const DEFAULT_X_OAUTH_SCOPE = "users.read tweet.read";
-const oauthStates = new Map<string, XOAuthStateRecord>();
+const OAUTH_COOKIE_NAME = "renaiss_x_oauth";
+const OAUTH_CALLBACK_PATH = "/api/auth/x/callback";
 const localArenaSocketTicketSecret = crypto.randomBytes(32).toString("base64url");
 
 export function installXAuthRoutes(app: Express) {
@@ -73,7 +70,7 @@ export function installXAuthRoutes(app: Express) {
 
   app.get("/api/auth/x/start", async (req, res) => {
     const config = readXAuthConfig();
-    const returnTo = sanitizeReturnTo(req.query.returnTo, req);
+    const returnTo = sanitizeReturnTo(req.query.returnTo);
     if (!config) {
       if (isDevAuthEnabled(req)) {
         redirectWithAuthSuccess(res, returnTo);
@@ -84,15 +81,17 @@ export function installXAuthRoutes(app: Express) {
     }
 
     try {
-      pruneOAuthStates();
       const callbackUrl = config.callbackUrl ?? callbackUrlFromRequest(req);
       const state = randomBase64Url(32);
       const codeVerifier = randomBase64Url(64);
-      oauthStates.set(state, {
-        codeVerifier,
-        returnTo,
-        createdAt: Date.now()
-      });
+      const browserToken = randomBase64Url(32);
+      const timestamp = Date.now();
+      await profileDatabase.query("DELETE FROM x_oauth_states WHERE expires_at <= $1", timestamp);
+      await profileDatabase.query(`
+        INSERT INTO x_oauth_states (state, browser_token, code_verifier, return_to, expires_at)
+        VALUES ($1, $2, $3, $4, $5)
+      `, state, hashBrowserToken(browserToken), codeVerifier, returnTo, timestamp + OAUTH_STATE_MAX_AGE_MS);
+      setOAuthCookie(res, req, browserToken);
       const authorizeUrl = new URL(X_AUTHORIZE_URL);
       authorizeUrl.searchParams.set("response_type", "code");
       authorizeUrl.searchParams.set("client_id", config.clientId);
@@ -113,29 +112,34 @@ export function installXAuthRoutes(app: Express) {
     const code = typeof req.query.code === "string" ? req.query.code : "";
     const state = typeof req.query.state === "string" ? req.query.state : "";
     const oauthError = typeof req.query.error === "string" ? req.query.error : "";
-    const record = oauthStates.get(state);
-    const returnTo = record?.returnTo ?? defaultClientOrigin();
+    let returnTo = defaultClientOrigin();
 
     if (!config) {
       redirectWithAuthError(res, returnTo, "x_auth_not_configured");
       return;
     }
-    if (oauthError) {
-      oauthStates.delete(state);
-      redirectWithAuthError(res, returnTo, "x_login_denied");
-      return;
-    }
-    if (!code || !state || !record || Date.now() - record.createdAt > OAUTH_STATE_MAX_AGE_MS) {
-      oauthStates.delete(state);
-      redirectWithAuthError(res, returnTo, "x_oauth_state_invalid");
-      return;
-    }
 
     try {
+      const browserToken = readCookies(req.headers.cookie)[OAUTH_COOKIE_NAME];
+      const [record] = state && browserToken
+        ? await profileDatabase.query<{ code_verifier: string; return_to: string }>(`
+            DELETE FROM x_oauth_states
+            WHERE state = $1 AND browser_token = $2 AND expires_at > $3
+            RETURNING code_verifier, return_to
+          `, state, hashBrowserToken(browserToken), Date.now())
+        : [];
+      if (record) {
+        returnTo = record.return_to;
+        setOAuthCookie(res, req, "");
+      }
+      if (oauthError || !code || !record) {
+        redirectWithAuthError(res, returnTo, oauthError && record ? "x_login_denied" : "x_oauth_state_invalid");
+        return;
+      }
+
       const callbackUrl = config.callbackUrl ?? callbackUrlFromRequest(req);
-      const accessToken = await exchangeXOAuthToken(config, code, callbackUrl, record.codeVerifier);
+      const accessToken = await exchangeXOAuthToken(config, code, callbackUrl, record.code_verifier);
       const profile = await fetchXProfile(accessToken.accessToken);
-      oauthStates.delete(state);
       setXSessionCookie(res, req, {
         provider: "x",
         userId: profile.id,
@@ -145,7 +149,6 @@ export function installXAuthRoutes(app: Express) {
       redirectWithAuthSuccess(res, returnTo);
     } catch (error) {
       console.error("X login callback failed", error);
-      oauthStates.delete(state);
       redirectWithAuthError(res, returnTo, "x_login_callback_failed");
     }
   });
@@ -404,7 +407,7 @@ function setXSessionCookie(res: Response, req: Request, payload: XSessionPayload
   const encodedPayload = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
   const signature = signSession(encodedPayload, config.sessionSecret);
   const cookie = `${SESSION_COOKIE_NAME}=${encodedPayload}.${signature}; Path=/; HttpOnly; Max-Age=${SESSION_MAX_AGE_SECONDS}${sessionCookieAttributes(req)}`;
-  res.setHeader("Set-Cookie", cookie);
+  res.append("Set-Cookie", cookie);
 }
 
 function clearXSessionCookie(res: Response, req: Request) {
@@ -424,7 +427,12 @@ function readCookies(header: string | undefined) {
       .map((cookie) => {
         const separator = cookie.indexOf("=");
         if (separator === -1) return [cookie, ""];
-        return [cookie.slice(0, separator), decodeURIComponent(cookie.slice(separator + 1))];
+        const name = cookie.slice(0, separator);
+        try {
+          return [name, decodeURIComponent(cookie.slice(separator + 1))];
+        } catch {
+          return [name, ""];
+        }
       })
   );
 }
@@ -477,22 +485,17 @@ function authCookieSameSite(): "Lax" | "Strict" | "None" {
   return "Lax";
 }
 
-function sanitizeReturnTo(value: unknown, req: Request) {
+function sanitizeReturnTo(value: unknown) {
   const fallback = defaultClientOrigin();
   if (typeof value !== "string") return fallback;
   try {
     const url = new URL(value);
-    const allowedOrigins = new Set([fallback, req.get("origin"), process.env.CLIENT_ORIGIN].filter(Boolean));
     if (url.protocol !== "http:" && url.protocol !== "https:") return fallback;
-    if (!allowedOrigins.has(url.origin) && !isLocalhostOrigin(url)) return fallback;
+    if (url.origin !== fallback && !isAllowedGameOrigin(url.origin)) return fallback;
     return url.toString();
   } catch {
     return fallback;
   }
-}
-
-function isLocalhostOrigin(url: URL) {
-  return ["localhost", "127.0.0.1", "::1"].includes(url.hostname);
 }
 
 function isLocalhostHost(hostname: string) {
@@ -519,12 +522,15 @@ function callbackUrlFromRequest(req: Request) {
 }
 
 function defaultClientOrigin() {
-  return process.env.CLIENT_ORIGIN?.trim() || "http://127.0.0.1:5173";
+  return process.env.CLIENT_ORIGIN?.trim() || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "http://127.0.0.1:5173");
 }
 
-function pruneOAuthStates() {
-  const now = Date.now();
-  for (const [state, record] of oauthStates) {
-    if (now - record.createdAt > OAUTH_STATE_MAX_AGE_MS) oauthStates.delete(state);
-  }
+function hashBrowserToken(token: string) {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+function setOAuthCookie(res: Response, req: Request, token: string) {
+  const maxAge = token ? OAUTH_STATE_MAX_AGE_MS / 1000 : 0;
+  const secure = process.env.AUTH_COOKIE_SECURE === "1" || req.secure || req.headers["x-forwarded-proto"] === "https";
+  res.append("Set-Cookie", `${OAUTH_COOKIE_NAME}=${token}; Path=${OAUTH_CALLBACK_PATH}; HttpOnly; Max-Age=${maxAge}; SameSite=Lax${secure ? "; Secure" : ""}`);
 }

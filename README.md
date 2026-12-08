@@ -70,6 +70,16 @@ After the login gate, route `/` opens the RPG village lobby and main game shell.
 
 No push is performed from this workspace unless explicitly approved.
 
+## Vercel and Neon
+
+The Vercel project builds the Vite client from the repository root. The web app, X OAuth, and Socket.IO use the same public origin. The Arena daemon runs the existing authoritative game simulation and receives WebSocket traffic from Vercel through Neon. Keep the Vercel worker and Neon in Singapore. The Cloudflare R2 release manifest controls runtime media.
+
+- `DATABASE_URL` is the pooled Neon URL. `GAME_RELAY_DATABASE_URL` is the direct URL for PostgreSQL notifications. Preview should use a separate Neon branch. Set a random `GAME_RELAY_SECRET` of at least 32 characters in each environment.
+- Apply the profile schema with `RENAISS_MIGRATION_DATABASE_URL` set to a direct URL, then run `pnpm --filter @renaiss-game/server exec tsx src/db/migrateProfileSchema.ts`.
+- Configure `CLIENT_ORIGIN`, `X_CLIENT_ID`, `X_CLIENT_SECRET`, `AUTH_SESSION_SECRET`, `AUTH_COOKIE_SECURE=1`, and `X_CALLBACK_URL` for the public origin. Register the exact callback in the X Developer Portal. Vercel requires Neon and uses no local SQLite storage. Local development without `DATABASE_URL` explicitly uses SQLite.
+- Vercel Daemons only run in production. To verify WebSockets with an isolated preview database, run `pnpm --filter @renaiss-game/server exec tsx src/realtime/runGameWorker.ts` using that branch and the preview relay secret. `/health` returns 503 when no worker reports health.
+- Wallet-based skills and equipment are stored in Neon per X account and wallet. Pet parties, ticket inventory and local battle preferences are saved in this browser under the authenticated account ID. Public wallet-card queries return no personal equipment for anonymous readers. Legacy wallet-only RPG progress cannot be assigned automatically to an X account. Active combat rooms remain in process and are reset when the authoritative worker restarts.
+
 ## Zeabur Data
 
 Production uses a Zeabur persistent Volume mounted at `/data`.
