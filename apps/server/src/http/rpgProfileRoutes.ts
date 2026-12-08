@@ -18,8 +18,8 @@ export function installRpgProfileRoutes(app: Express) {
   const allowDefaultWalletRefresh = process.env.RENAISS_RPG_REFRESH_DEFAULT_WALLET === "1";
 
   app.get("/api/rpg/wallet-cards/:walletAddress", asyncRoute(async (req, res) => {
-    const ownerKey = requireRpgOwner(req, res);
-    if (!ownerKey) return;
+    const user = resolveHttpAuthUser(req);
+    const ownerKey = user && arenaProgressionOwnerKey(user.provider, user.id);
     const wallet = normalizeRpgWalletAddress(req.params.walletAddress);
     if (isDefaultRpgWallet(wallet) && (!allowDefaultWalletRefresh || req.query.refresh !== "1")) {
       await persistRpgWalletCards(wallet, DEFAULT_RPG_WALLET_CARDS);
@@ -40,8 +40,7 @@ export function installRpgProfileRoutes(app: Express) {
         collectibles: cards,
         profileDb: rpgProfileDbPath(),
         cachedAt: stored.lastSeenAt || Date.now(),
-        cardSkillBindings: await getRpgCardSkillBindings(ownerKey, wallet),
-        petCardLoadouts: await getRpgPetCardLoadouts(ownerKey, wallet)
+        ...await readPlayerEquipment(ownerKey, wallet)
       });
       return;
     }
@@ -63,8 +62,7 @@ export function installRpgProfileRoutes(app: Express) {
           collectibles: stored.cards,
           profileDb: rpgProfileDbPath(),
           cachedAt: stored.lastSeenAt,
-          cardSkillBindings: await getRpgCardSkillBindings(ownerKey, wallet),
-          petCardLoadouts: await getRpgPetCardLoadouts(ownerKey, wallet)
+          ...await readPlayerEquipment(ownerKey, wallet)
         });
         return;
       }
@@ -76,8 +74,7 @@ export function installRpgProfileRoutes(app: Express) {
       res.json({
         ...result,
         profileDb: rpgProfileDbPath(),
-        cardSkillBindings: await getRpgCardSkillBindings(ownerKey, result.walletAddress),
-        petCardLoadouts: await getRpgPetCardLoadouts(ownerKey, result.walletAddress)
+        ...await readPlayerEquipment(ownerKey, result.walletAddress)
       });
       return;
     }
@@ -98,8 +95,7 @@ export function installRpgProfileRoutes(app: Express) {
         collectibles: stored.cards,
         profileDb: rpgProfileDbPath(),
         cachedAt: stored.lastSeenAt,
-        cardSkillBindings: await getRpgCardSkillBindings(ownerKey, wallet),
-        petCardLoadouts: await getRpgPetCardLoadouts(ownerKey, wallet)
+        ...await readPlayerEquipment(ownerKey, wallet)
       });
       return;
     }
@@ -159,15 +155,16 @@ export function installRpgProfileRoutes(app: Express) {
     }
 
     const createdAt = Date.now();
-    const cardSkillBindings = await bindRpgWalletCardSkill(ownerKey, wallet, cardId, move.id, result.ticket.id);
-    const persistedMove = getRpgMoveById(cardSkillBindings[cardId]) ?? move;
+    const { cardSkillBindings, alreadyBound } = await bindRpgWalletCardSkill(ownerKey, wallet, cardId, move.id, result.ticket.id);
+    const persistedMove = getRpgMoveById(cardSkillBindings[cardId]);
+    if (!persistedMove) throw new Error("Stored card skill is missing.");
     res.json({
       success: true,
-      alreadyBound: false,
+      alreadyBound,
       cardSkillBindings,
       petCardLoadouts: await getRpgPetCardLoadouts(ownerKey, wallet),
       entry: {
-        id: `${cardId}-${move.id}-${createdAt}`,
+        id: alreadyBound ? `${cardId}-${persistedMove.id}` : `${cardId}-${persistedMove.id}-${createdAt}`,
         ticketId: result.ticket.id,
         ticketLabel: result.ticket.label,
         createdAt,
@@ -217,9 +214,18 @@ export function installRpgProfileRoutes(app: Express) {
   }));
 }
 
+async function readPlayerEquipment(ownerKey: string | null, wallet: string) {
+  if (!ownerKey) return { cardSkillBindings: {}, petCardLoadouts: {} };
+  const [cardSkillBindings, petCardLoadouts] = await Promise.all([
+    getRpgCardSkillBindings(ownerKey, wallet),
+    getRpgPetCardLoadouts(ownerKey, wallet)
+  ]);
+  return { cardSkillBindings, petCardLoadouts };
+}
+
 function requireRpgOwner(req: Request, res: Response) {
   const origin = req.get("origin");
-  if (req.method !== "GET" && (!origin || !isAllowedGameOrigin(origin))) {
+  if (!origin || !isAllowedGameOrigin(origin)) {
     res.status(403).json({ success: false, reason: "rpg_progression_origin_required" });
     return null;
   }

@@ -1544,7 +1544,7 @@ async function inspectLoadoutContract(page, classId, expectedLoadout) {
         (player) => player.id === scene.snapshot.selfId
       );
       const stored = JSON.parse(
-        localStorage.getItem("renaiss:arena-catalog-loadouts:v3") ?? "null"
+        localStorage.getItem("renaiss:arena-catalog-loadouts:v3:dev:local-dev") ?? "null"
       );
       const hud = Object.fromEntries(
         ["skillQ", "skillE", "skillR"].map((slot) => {
@@ -2024,7 +2024,7 @@ async function openArena({
       localStorage.setItem("renaiss:first-language-selected:v2", "1");
       localStorage.setItem("renaiss:tutorial:arena:v1", "1");
       localStorage.setItem(
-        "renaiss:arena-catalog-loadouts:v3",
+        "renaiss:arena-catalog-loadouts:v3:dev:local-dev",
         JSON.stringify({ [selectedClass]: storedLoadout })
       );
       localStorage.setItem("renaiss.engineer.turret-kind", engineerTurretKind);

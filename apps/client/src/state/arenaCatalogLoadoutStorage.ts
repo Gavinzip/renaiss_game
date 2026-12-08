@@ -1,3 +1,4 @@
+import { playerStorage } from "./playerStorage";
 import {
   CLASS_ORDER,
   createEmptyArenaCatalogLoadouts,
@@ -17,7 +18,7 @@ export function loadArenaCatalogLoadouts(): ArenaCatalogLoadouts {
   if (typeof window === "undefined") return defaults;
 
   try {
-    const stored = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "null") as
+    const stored = JSON.parse(playerStorage.getItem(STORAGE_KEY) ?? "null") as
       | Partial<Record<ClassId, unknown>>
       | null;
     if (!stored) return defaults;
@@ -38,5 +39,5 @@ export function loadArenaCatalogLoadouts(): ArenaCatalogLoadouts {
 
 export function saveArenaCatalogLoadouts(loadouts: ArenaCatalogLoadouts) {
   if (typeof window === "undefined") return;
-  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(loadouts));
+  playerStorage.setItem(STORAGE_KEY, JSON.stringify(loadouts));
 }

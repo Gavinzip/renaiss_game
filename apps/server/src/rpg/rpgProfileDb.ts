@@ -360,12 +360,12 @@ export async function getRpgPetCardLoadouts(ownerKey: string, walletAddress: str
 export async function bindRpgWalletCardSkill(ownerKey: string, walletAddress: string, cardId: string, moveId: string, ticketId: string) {
   const wallet = normalizeRpgWalletAddress(walletAddress);
   const timestamp = now();
-  await db.query(`
+  const inserted = await db.query(`
     INSERT INTO rpg_player_card_skill_bindings (owner_key, wallet_address, card_id, move_id, ticket_id, created_at)
     VALUES ($1, $2, $3, $4, $5, $6)
-    ON CONFLICT(owner_key, wallet_address, card_id) DO NOTHING
+    ON CONFLICT(owner_key, wallet_address, card_id) DO NOTHING RETURNING card_id
   `, ownerKey, wallet, cardId, moveId, ticketId, timestamp);
-  return getRpgCardSkillBindings(ownerKey, wallet);
+  return { alreadyBound: inserted.length === 0, cardSkillBindings: await getRpgCardSkillBindings(ownerKey, wallet) };
 }
 
 export async function equipRpgCardToPet(ownerKey: string, walletAddress: string, petId: string, cardId: string, expectedElement: RpgElement, maxCards = 5) {

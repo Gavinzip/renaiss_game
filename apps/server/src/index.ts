@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { Server } from "socket.io";
 import { ARENA_CONTENT_MANIFEST_V1_SOURCE_SHA256, ARENA_PROTOCOL_V1_SCHEMA_SHA256, CLASS_ORDER, MAP_PROP_TYPES, WORLD, isArenaCatalogLoadout, isArenaCatalogLoadoutCompatibleWithTurretKind, isArenaGameMode, isArenaLoadout, isEngineerTurretKind, type AssetsReadyRequest, type ClassId, type Collider, type ClassSwitchRequest, type JoinRequest, type MapProp, type MatchAssetManifest, type MatchPrepareRequest, type RpgVersusJoinRequest, type RpgVersusRematchRequest, type RpgVersusSubmitActions } from "@renaiss-game/shared";
@@ -298,7 +298,7 @@ io.on("connection", (socket) => {
 
   socket.on("rpg_create_room", (request: Partial<RpgVersusJoinRequest> = {}) => {
     try {
-      const sessionId = normalizeRpgSessionId(request.sessionId);
+      const sessionId = rpgPlayerSessionId(request.sessionId, arenaAuthUser);
       if (!sessionId) {
         socket.emit("rpg_error", { message: "Missing RPG session. Please reopen the gym room." });
         return;
@@ -312,7 +312,7 @@ io.on("connection", (socket) => {
   });
 
   socket.on("rpg_join_room", (request: Partial<RpgVersusJoinRequest> = {}) => {
-    const sessionId = normalizeRpgSessionId(request.sessionId);
+    const sessionId = rpgPlayerSessionId(request.sessionId, arenaAuthUser);
     if (!sessionId) {
       socket.emit("rpg_error", { message: "Missing RPG session. Please reopen the gym room." });
       return;
@@ -718,10 +718,11 @@ function isClassId(value: unknown): value is ClassId {
   return typeof value === "string" && CLASS_ORDER.includes(value as ClassId);
 }
 
-function normalizeRpgSessionId(sessionId: unknown) {
-  if (typeof sessionId !== "string") return null;
+function rpgPlayerSessionId(sessionId: unknown, user: ReturnType<typeof resolveArenaSocketAuthUser>) {
+  if (!user || typeof sessionId !== "string") return null;
   const normalized = sessionId.trim().replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
-  return normalized.length >= 16 ? normalized : null;
+  if (normalized.length < 16) return null;
+  return createHash("sha256").update(JSON.stringify([user.provider, user.id, normalized])).digest("hex");
 }
 
 function emitRpgState(socketId: string) {

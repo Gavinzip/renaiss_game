@@ -1568,8 +1568,8 @@ async function currentLeftPetInfo(page: Page) {
 }
 
 async function installSupportMoveLoadout(page: Page) {
-  await page.evaluate(() => {
-    const storageKey = "renaiss-rpg-progress-v1";
+  await page.evaluate((ownerKey) => {
+    const storageKey = `renaiss-rpg-progress-v1:${ownerKey}`;
     const raw = localStorage.getItem(storageKey);
     const persisted = raw ? JSON.parse(raw) as { state?: Record<string, unknown>; version?: number } : {};
     const state = { ...(persisted.state ?? {}) };
@@ -1596,7 +1596,7 @@ async function installSupportMoveLoadout(page: Page) {
         petMoveLoadouts
       }
     }));
-  });
+  }, `${PLAYTEST_AUTH_SESSION.user.provider}:${PLAYTEST_AUTH_SESSION.user.id}`);
 }
 
 async function openCurrentLeftCommandRow(page: Page, definitionId?: string) {

@@ -22,13 +22,13 @@ export function isAllowedGameOrigin(origin: string) {
   const normalized = normalizeOrigin(origin);
   if (!normalized) return false;
   if (configuredOrigins().has(normalized)) return true;
-  return isLocalhostOrigin(normalized);
+  return process.env.VERCEL !== "1" && process.env.RENAISS_GAME_DAEMON !== "1" && isLocalhostOrigin(normalized);
 }
 
 function configuredOrigins() {
   const origins = new Set<string>();
   for (const value of [
-    DEFAULT_PUBLIC_ORIGIN,
+    process.env.VERCEL === "1" || process.env.RENAISS_GAME_DAEMON === "1" ? undefined : DEFAULT_PUBLIC_ORIGIN,
     process.env.SERVER_PUBLIC_ORIGIN,
     process.env.CLIENT_ORIGIN,
     vercelOrigin(process.env.VERCEL_URL),
