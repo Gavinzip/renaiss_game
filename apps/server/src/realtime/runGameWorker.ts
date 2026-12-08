@@ -8,12 +8,15 @@ import { updateWorkerHealth } from "./workerHealth";
 // Set this before the game module loads. The worker owns the one in-memory
 // simulation and exposes its Socket.IO server on loopback only.
 process.env.RENAISS_GAME_DAEMON = "1";
-const { startGameServer, readAuthoritativeGameHealth } = await import("../index");
 const port = Number(process.env.PORT ?? 8787);
 const peers = new Map<string, { gateway: string; socket: WebSocket }>();
 const gateways = new Map<string, number>();
 const GATEWAY_TIMEOUT_MS = 15_000;
 let stopping = false;
+let closeRelay: (() => Promise<void>) | undefined;
+
+process.once("SIGTERM", stop);
+process.once("SIGINT", stop);
 
 function onMessage(message: Message) {
   if (message.kind === "heartbeat" || message.kind === "open") {
@@ -54,8 +57,10 @@ function fail(error: unknown) {
   process.exit(1);
 }
 
+const { startGameServer, readAuthoritativeGameHealth } = await import("../index");
 await startGameServer("127.0.0.1");
 const relay = await openPostgresSocketRelay(WORKER_CHANNEL, onMessage, fail, true);
+closeRelay = relay.close;
 await updateWorkerHealth(readAuthoritativeGameHealth());
 let updatingHealth = false;
 setInterval(() => {
@@ -75,8 +80,6 @@ function stop() {
   if (stopping) return;
   stopping = true;
   for (const peer of peers.values()) peer.socket.close(1012, "Game worker restarting");
-  void relay.close().finally(() => process.exit(0));
+  if (!closeRelay) process.exit(0);
+  void closeRelay().finally(() => process.exit(0));
 }
-
-process.once("SIGTERM", stop);
-process.once("SIGINT", stop);
