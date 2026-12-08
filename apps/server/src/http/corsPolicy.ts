@@ -31,6 +31,8 @@ function configuredOrigins() {
     DEFAULT_PUBLIC_ORIGIN,
     process.env.SERVER_PUBLIC_ORIGIN,
     process.env.CLIENT_ORIGIN,
+    vercelOrigin(process.env.VERCEL_URL),
+    vercelOrigin(process.env.VERCEL_BRANCH_URL),
     process.env.LOCAL_DEV_ORIGINS
   ]) {
     for (const origin of splitOriginList(value)) {
@@ -63,4 +65,8 @@ function isLocalhostOrigin(origin: string) {
   } catch {
     return false;
   }
+}
+
+function vercelOrigin(host: string | undefined) {
+  return host ? `https://${host}` : undefined;
 }

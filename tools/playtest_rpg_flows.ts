@@ -104,6 +104,9 @@ function startGameServer(port: number, profileDbPath = "", preferSqliteWalletCar
     env: {
       ...process.env,
       PORT: String(port),
+      DEV_AUTH_BYPASS: "1",
+      DEV_AUTH_USER_ID: PLAYTEST_AUTH_SESSION.user.id,
+      DEV_AUTH_USERNAME: PLAYTEST_AUTH_SESSION.user.username,
       ...(profileDbPath ? { RENAISS_RPG_DB_PATH: profileDbPath } : {}),
       ...(preferSqliteWalletCards ? { RENAISS_RPG_WALLET_SQLITE_FIRST: "1" } : {})
     },
@@ -122,7 +125,7 @@ function startGameServer(port: number, profileDbPath = "", preferSqliteWalletCar
 async function seedPlaytestWalletCards(profileDbPath: string) {
   process.env.RENAISS_RPG_DB_PATH = profileDbPath;
   const { persistRpgWalletCards } = await import("../apps/server/src/rpg/rpgProfileDb");
-  persistRpgWalletCards(PLAYTEST_WALLET_ADDRESS, [
+  await persistRpgWalletCards(PLAYTEST_WALLET_ADDRESS, [
     playtestCard("playtest-charizard-high", "Charizard-Holo", "Playtest Fire Vault", 881, "Fire"),
     playtestCard("playtest-pikachu-light", "Pikachu-Holo", "Playtest Light Vault", 760, "Light"),
     playtestCard("playtest-gengar-dark", "Gengar Ex", "Playtest Dark Vault", 640, "Dark"),
